@@ -15,6 +15,7 @@ os.environ.setdefault("DATABASE_URL", "dbname=vguard_test")
 os.environ["PHOTOS_DIR"] = tempfile.mkdtemp()
 os.environ["DASHBOARD_PASSWORD"] = "senha-de-teste"
 
+import psycopg2.extras
 from fastapi.testclient import TestClient
 
 import app
@@ -170,6 +171,28 @@ def test_fleet(client):
     assert one("/api/health?device=inexistente")["last_event"] is None
 
 
+def test_telemetry_period(client):
+    # 2 h de telemetria, 1 linha por segundo, terminando agora.
+    app.new_device("vguard-03")
+    # Ímpar e já passado: as 7200 linhas caem em exatamente 3600 grupos de 2 s.
+    now = int(time.time()) // 2 * 2 - 1
+    with app.db() as cur:
+        psycopg2.extras.execute_values(cur, "INSERT INTO telemetry (device_id, ts, data) VALUES %s",
+                                       [("vguard-03", float(now - s), '{"obd": {"speed": 1}}') for s in range(7200)])
+    get = lambda since: client.get("/api/telemetry?device=vguard-03&since=%d" % since, auth=VIEWER).json()
+
+    hour = get(now - 3600)                      # 1 h: tudo, 1 por segundo
+    assert [r["ts"] for r in hour] == [float(t) for t in range(now - 3600, now + 1)]
+
+    two = get(now - 7200)                       # 2 h: 1 a cada 2 s, no máximo 3600 pontos
+    ts = [r["ts"] for r in two]
+    assert ts == sorted(ts) and len(ts) == 3600
+    assert all(b - a == 2 for a, b in zip(ts, ts[1:])) and ts[-1] == now
+    assert two[0]["data"] == {"obd": {"speed": 1}}
+
+    assert get(now + 60) == []                  # since no futuro: nada, sem erro
+
+
 if __name__ == "__main__":
     with TestClient(app.app) as client:
         pi = reset()
@@ -178,4 +201,5 @@ if __name__ == "__main__":
         test_photo(client, pi, event_id)
         test_dashboard(client, pi, event_id)
         test_fleet(client)
+        test_telemetry_period(client)
     print("OK")

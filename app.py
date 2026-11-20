@@ -5,7 +5,7 @@ Recebe o que o Sync da Raspberry Pi envia e serve o dashboard:
 
     Raspberry Pi (Sync)              Dashboard (navegador)
     POST /api/health                 GET /api/devices  (frota)
-    POST /api/telemetry              GET /api/health, /api/telemetry  (?device=<id>)
+    POST /api/telemetry              GET /api/health, /api/telemetry  (?device=<id>, ?since=<epoch>)
     PUT  /api/events/{id}            GET /api/events (?device=<id>), /api/events/{id}
     PUT  /api/events/{id}/photo      GET /api/events/{id}/photo
                                      GET /  (index.html do dashboard)
@@ -21,6 +21,7 @@ Documentação OpenAPI em /docs.
 import contextlib
 import hashlib
 import hmac
+import math
 import os
 import secrets
 import sys
@@ -49,6 +50,9 @@ DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 # Teto de linhas por consulta (1 linha/s = ~3 h).
 TELEMETRY_LIMIT = 10000
+# Pontos no máximo por período pedido (?since=): o gráfico de 7 dias não
+# baixa 600 mil linhas a cada atualização.
+TELEMETRY_POINTS = 3600
 
 
 # ============================================================
@@ -347,14 +351,34 @@ def photo(event_id: uuid.UUID):
 
 
 @app.get("/api/telemetry", dependencies=[Depends(viewer)])
-def telemetry(device: Optional[str] = None):
+def telemetry(device: Optional[str] = None, since: Optional[float] = None):
+    """
+    Sem since: as últimas TELEMETRY_LIMIT linhas. Com since (epoch, em s): de
+    since até agora, a última linha de cada intervalo de floor(período /
+    TELEMETRY_POINTS) s, no mínimo 1 (1 h = 1 por segundo, 24 h = 1 a cada
+    24 s): até 2 x TELEMETRY_POINTS pontos. O painel faz a mesma conta para
+    mostrar a resolução.
+    """
     with db() as cur:
+        if since is None:
+            cur.execute(
+                "SELECT ts, data FROM telemetry WHERE " + DEVICE_FILTER +
+                " ORDER BY ts DESC LIMIT %(limit)s",
+                {"device": device, "limit": TELEMETRY_LIMIT}
+            )
+            return list(reversed(cur.fetchall()))
+        # ponytail: uma linha por intervalo, não a média: um pico de poucos
+        # segundos pode sumir nas 24 h. Guardar média e máximo por intervalo
+        # se o gráfico precisar mostrar picos.
+        # floor, não ceil: "1 h" chega aqui com alguns ms a mais e continuaria 1 por segundo.
+        step = max(1, math.floor((time.time() - since) / TELEMETRY_POINTS))
         cur.execute(
-            "SELECT ts, data FROM telemetry WHERE " + DEVICE_FILTER +
-            " ORDER BY ts DESC LIMIT %(limit)s",
-            {"device": device, "limit": TELEMETRY_LIMIT}
+            "SELECT DISTINCT ON (floor(ts / %(step)s)) ts, data FROM telemetry"
+            " WHERE " + DEVICE_FILTER + " AND ts >= %(since)s"
+            " ORDER BY floor(ts / %(step)s), ts DESC LIMIT %(limit)s",
+            {"device": device, "since": since, "step": step, "limit": TELEMETRY_LIMIT}
         )
-        return list(reversed(cur.fetchall()))
+        return cur.fetchall()
 
 
 @app.get("/", dependencies=[Depends(viewer)])

@@ -292,8 +292,9 @@ def event_row(k, ts):
     data = stamped(k, ts)
     window = [{"ts": ts + i / 2, "source": s, "data": sample(k, ts + i / 2)[s]}
               for i in range(-20, 21) for s in ("obd", "imu") if s == "imu" or i % 2 == 0]
-    kind = random.choice(["fadiga", "distracao"])
-    return (str(uuid.uuid4()), CARS[k][0], kind, ts, round(random.uniform(0.7, 0.98), 2),
+    kind = random.choice(["fadiga", "distracao", "sem_rosto"])
+    score = 0.7 if kind == "sem_rosto" else round(random.uniform(0.7, 0.98), 2)   # como a visão
+    return (str(uuid.uuid4()), CARS[k][0], kind, ts, score,
             Json(data), Json(window))
 
 
