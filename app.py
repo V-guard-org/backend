@@ -5,7 +5,8 @@ Recebe o que o Sync da Raspberry Pi envia e serve o dashboard:
 
     Raspberry Pi (Sync)              Dashboard (navegador)
     POST /api/health                 GET /api/devices  (frota)
-    POST /api/telemetry              GET /api/health, /api/telemetry  (?device=<id>, ?since=<epoch>)
+    POST /api/telemetry              GET /api/health, /api/telemetry  (?device=<id>, ?since=, ?until=)
+                                     GET /api/telemetry/series  (o gráfico: média, mín. e máx. por intervalo)
     PUT  /api/events/{id}            GET /api/events (?device=<id>), /api/events/{id}
     PUT  /api/events/{id}/photo      GET /api/events/{id}/photo
                                      GET /  (index.html do dashboard)
@@ -53,6 +54,9 @@ TELEMETRY_LIMIT = 10000
 # Pontos no máximo por período pedido (?since=): o gráfico de 7 dias não
 # baixa 600 mil linhas a cada atualização.
 TELEMETRY_POINTS = 3600
+# Acima disto o carro está andando: o mesmo MOVING_KMH do sem rosto na Pi
+# (integracao/events/event_manager.py) e do "Em movimento" do painel.
+MOVING_KMH = 3.0
 
 
 # ============================================================
@@ -351,13 +355,14 @@ def photo(event_id: uuid.UUID):
 
 
 @app.get("/api/telemetry", dependencies=[Depends(viewer)])
-def telemetry(device: Optional[str] = None, since: Optional[float] = None):
+def telemetry(device: Optional[str] = None, since: Optional[float] = None,
+              until: Optional[float] = None):
     """
-    Sem since: as últimas TELEMETRY_LIMIT linhas. Com since (epoch, em s): de
-    since até agora, a última linha de cada intervalo de floor(período /
-    TELEMETRY_POINTS) s, no mínimo 1 (1 h = 1 por segundo, 24 h = 1 a cada
-    24 s): até 2 x TELEMETRY_POINTS pontos. O painel faz a mesma conta para
-    mostrar a resolução.
+    As linhas como chegaram, para o mapa e os mostradores (o gráfico usa a
+    /api/telemetry/series). Sem since: as últimas TELEMETRY_LIMIT linhas. Com
+    since (epoch, em s): de since até until (ou agora), a última linha de cada
+    intervalo de floor(período / TELEMETRY_POINTS) s, no mínimo 1: até
+    2 x TELEMETRY_POINTS pontos.
     """
     with db() as cur:
         if since is None:
@@ -367,18 +372,59 @@ def telemetry(device: Optional[str] = None, since: Optional[float] = None):
                 {"device": device, "limit": TELEMETRY_LIMIT}
             )
             return list(reversed(cur.fetchall()))
-        # ponytail: uma linha por intervalo, não a média: um pico de poucos
-        # segundos pode sumir nas 24 h. Guardar média e máximo por intervalo
-        # se o gráfico precisar mostrar picos.
+        # Uma linha por intervalo basta para o trajeto no mapa; o gráfico, que
+        # precisa dos picos, usa a média, o mínimo e o máximo da série.
         # floor, não ceil: "1 h" chega aqui com alguns ms a mais e continuaria 1 por segundo.
-        step = max(1, math.floor((time.time() - since) / TELEMETRY_POINTS))
+        step = max(1, math.floor(((until or time.time()) - since) / TELEMETRY_POINTS))
         cur.execute(
             "SELECT DISTINCT ON (floor(ts / %(step)s)) ts, data FROM telemetry"
             " WHERE " + DEVICE_FILTER + " AND ts >= %(since)s"
+            " AND (%(until)s IS NULL OR ts < %(until)s)"
             " ORDER BY floor(ts / %(step)s), ts DESC LIMIT %(limit)s",
-            {"device": device, "since": since, "step": step, "limit": TELEMETRY_LIMIT}
+            {"device": device, "since": since, "until": until, "step": step, "limit": TELEMETRY_LIMIT}
         )
         return cur.fetchall()
+
+
+# Intervalos da série em s: horários redondos, para o rótulo dizer "média de 5 min".
+SERIES_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
+
+
+def _number(path):
+    """O valor do JSONB como número, ou NULL se não for número (um texto não derruba a consulta)."""
+    return ("CASE WHEN jsonb_typeof(data #> '{%s}') = 'number'"
+            " THEN (data #>> '{%s}')::float END" % (path, path))
+
+
+@app.get("/api/telemetry/series", dependencies=[Depends(viewer)])
+def telemetry_series(since: float, device: Optional[str] = None,
+                     until: Optional[float] = None, buckets: int = 300):
+    """
+    O gráfico do painel: de since até until (ou agora), por intervalo de
+    `step` s, a média, o mínimo e o máximo da velocidade (a do OBD-II ou, sem
+    ela, a do GPS) e da rotação, e quanto tempo o carro andou. `step` é o
+    menor de SERIES_STEPS que dá até `buckets` intervalos (o painel pede
+    metade da largura do gráfico em pixels). Intervalo sem linha não vem.
+    """
+    until = time.time() if until is None else until
+    buckets = min(max(buckets, 10), 1000)
+    span = max(until - since, 1)
+    step = next((s for s in SERIES_STEPS if span / s <= buckets), SERIES_STEPS[-1])
+    with db() as cur:
+        cur.execute(
+            "WITH r AS (SELECT ts,"
+            " coalesce(" + _number("obd,speed") + ", " + _number("gps,speed") + ") AS sp, "
+            + _number("obd,rpm") + " AS rpm"
+            " FROM telemetry WHERE " + DEVICE_FILTER + " AND ts >= %(since)s AND ts < %(until)s)"
+            " SELECT floor(ts / %(step)s) * %(step)s AS t, count(*) AS n,"
+            " avg(sp) AS speed_avg, min(sp) AS speed_min, max(sp) AS speed_max,"
+            " avg(rpm) AS rpm_avg, min(rpm) AS rpm_min, max(rpm) AS rpm_max,"
+            " count(*) FILTER (WHERE sp > %(moving)s) AS moving,"
+            " coalesce(sum(sp) FILTER (WHERE sp > %(moving)s), 0) AS moving_speed_sum"
+            " FROM r GROUP BY 1 ORDER BY 1",
+            {"device": device, "since": since, "until": until, "step": step, "moving": MOVING_KMH}
+        )
+        return {"step": step, "series": cur.fetchall()}
 
 
 @app.get("/", dependencies=[Depends(viewer)])

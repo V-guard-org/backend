@@ -193,6 +193,43 @@ def test_telemetry_period(client):
     assert get(now + 60) == []                  # since no futuro: nada, sem erro
 
 
+def test_telemetry_series(client):
+    # 10 min com OBD (velocidade 0..59 repetindo, rotação 1000 + s), um vão,
+    # 1 min só com o GPS e uma linha com a velocidade em texto.
+    app.new_device("vguard-05")
+    B = 1_800_000                               # múltiplo de 3600: intervalos alinhados
+    rows = [(B + s, {"obd": {"speed": s % 60, "rpm": 1000 + s}}) for s in range(600)]
+    rows += [(B + s, {"gps": {"lat": -25.4, "lon": -49.2, "speed": 50}}) for s in range(900, 960)]
+    rows += [(B + 999, {"obd": {"speed": "x"}})]
+    with app.db() as cur:
+        psycopg2.extras.execute_values(cur, "INSERT INTO telemetry (device_id, ts, data) VALUES %s",
+                                       [("vguard-05", float(t), psycopg2.extras.Json(d)) for t, d in rows])
+    get = lambda q: client.get("/api/telemetry/series?device=vguard-05&" + q, auth=VIEWER).json()
+
+    r = get("since=%d&until=%d" % (B, B + 3600))   # 3600 s / 300 intervalos → 15 s
+    assert r["step"] == 15
+    first = r["series"][0]
+    assert (first["t"], first["n"]) == (B, 15)
+    assert (first["speed_avg"], first["speed_min"], first["speed_max"]) == (7, 0, 14)
+    assert (first["rpm_avg"], first["rpm_min"], first["rpm_max"]) == (1007, 1000, 1014)
+    assert (first["moving"], first["moving_speed_sum"]) == (11, sum(range(4, 15)))   # acima de 3 km/h
+    ts = [b["t"] for b in r["series"]]
+    assert ts[:40] == [B + 15 * i for i in range(40)] and B + 600 not in ts          # o vão não vem
+    gps = next(b for b in r["series"] if b["t"] == B + 900)
+    assert (gps["speed_avg"], gps["rpm_avg"]) == (50, None)                         # sem OBD: o GPS
+    text = next(b for b in r["series"] if b["t"] == B + 990)
+    assert (text["n"], text["speed_avg"]) == (1, None)                              # texto não derruba
+
+    cut = get("since=%d&until=%d&buckets=20" % (B, B + 300))                        # until corta
+    assert (cut["step"], len(cut["series"])) == (15, 20)
+    steps = lambda span, buckets=300: get("since=%d&until=%d&buckets=%d" % (B, B + span, buckets))["step"]
+    assert (steps(3600, 1000), steps(5 * 3600), steps(86400), steps(7 * 86400)) == (5, 60, 300, 3600)
+    assert steps(7 * 86400, 10**6) == 900                                           # buckets no máximo 1000
+
+    raw = client.get("/api/telemetry?device=vguard-05&since=%d&until=%d" % (B, B + 10), auth=VIEWER).json()
+    assert [r["ts"] for r in raw] == [float(B + s) for s in range(10)]
+
+
 if __name__ == "__main__":
     with TestClient(app.app) as client:
         pi = reset()
@@ -202,4 +239,5 @@ if __name__ == "__main__":
         test_dashboard(client, pi, event_id)
         test_fleet(client)
         test_telemetry_period(client)
+        test_telemetry_series(client)
     print("OK")
