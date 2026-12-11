@@ -190,6 +190,9 @@ def test_telemetry_period(client):
     assert all(b - a == 2 for a, b in zip(ts, ts[1:])) and ts[-1] == now
     assert two[0]["data"] == {"obd": {"speed": 1}}
 
+    week = get(now - 7 * 86400)                 # 7 dias: conta as linhas, não o período (2 h vêm com 3600 pontos)
+    assert [r["ts"] for r in week] == ts
+
     assert get(now + 60) == []                  # since no futuro: nada, sem erro
 
 

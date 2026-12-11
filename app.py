@@ -22,7 +22,6 @@ Documentação OpenAPI em /docs.
 import contextlib
 import hashlib
 import hmac
-import math
 import os
 import secrets
 import sys
@@ -360,9 +359,9 @@ def telemetry(device: Optional[str] = None, since: Optional[float] = None,
     """
     As linhas como chegaram, para o mapa e os mostradores (o gráfico usa a
     /api/telemetry/series). Sem since: as últimas TELEMETRY_LIMIT linhas. Com
-    since (epoch, em s): de since até until (ou agora), a última linha de cada
-    intervalo de floor(período / TELEMETRY_POINTS) s, no mínimo 1: até
-    2 x TELEMETRY_POINTS pontos.
+    since (epoch, em s): de since até until (ou agora), 1 a cada
+    floor(linhas / TELEMETRY_POINTS) linhas, no mínimo 1, a contar da mais
+    nova: até 2 x TELEMETRY_POINTS pontos.
     """
     with db() as cur:
         if since is None:
@@ -372,16 +371,19 @@ def telemetry(device: Optional[str] = None, since: Optional[float] = None,
                 {"device": device, "limit": TELEMETRY_LIMIT}
             )
             return list(reversed(cur.fetchall()))
-        # Uma linha por intervalo basta para o trajeto no mapa; o gráfico, que
-        # precisa dos picos, usa a média, o mínimo e o máximo da série.
-        # floor, não ceil: "1 h" chega aqui com alguns ms a mais e continuaria 1 por segundo.
-        step = max(1, math.floor(((until or time.time()) - since) / TELEMETRY_POINTS))
+        # Uma a cada k linhas basta para o trajeto no mapa; o gráfico, que precisa
+        # dos picos, usa a média, o mínimo e o máximo da série. k vem das linhas
+        # que existem, não do período: uma volta de 13 min em "7 dias" vem inteira.
+        # floor, não ceil: "1 h" tem 3601 linhas e continua 1 por segundo.
+        # shortcut: o count(*) OVER () lê o jsonb do período todo; contar só ts se 7 dias contínuos ficarem lentos.
         cur.execute(
-            "SELECT DISTINCT ON (floor(ts / %(step)s)) ts, data FROM telemetry"
-            " WHERE " + DEVICE_FILTER + " AND ts >= %(since)s"
-            " AND (%(until)s IS NULL OR ts < %(until)s)"
-            " ORDER BY floor(ts / %(step)s), ts DESC LIMIT %(limit)s",
-            {"device": device, "since": since, "until": until, "step": step, "limit": TELEMETRY_LIMIT}
+            "SELECT ts, data FROM (SELECT ts, data,"
+            " row_number() OVER (ORDER BY ts DESC) - 1 AS i, count(*) OVER () AS total"
+            " FROM telemetry WHERE " + DEVICE_FILTER + " AND ts >= %(since)s"
+            " AND (%(until)s IS NULL OR ts < %(until)s)) r"
+            " WHERE mod(i, greatest(1, floor(total / %(points)s))::int) = 0"
+            " ORDER BY ts LIMIT %(limit)s",
+            {"device": device, "since": since, "until": until, "points": TELEMETRY_POINTS, "limit": TELEMETRY_LIMIT}
         )
         return cur.fetchall()
 
