@@ -101,7 +101,7 @@ def test_photo(client, pi, event_id):
 
 def test_dashboard(client, pi, event_id):
     # Sem login, ou com senha errada, nada do dashboard abre.
-    for path in ["/", "/api/health", "/api/events", "/api/telemetry", "/api/events/" + event_id]:
+    for path in ["/", "/api/health", "/api/events", "/api/telemetry", "/api/days", "/api/events/" + event_id]:
         assert client.get(path).status_code == 401, path
         assert client.get(path, auth=("vguard", "errada")).status_code == 401, path
 
@@ -233,6 +233,41 @@ def test_telemetry_series(client):
     assert [r["ts"] for r in raw] == [float(B + s) for s in range(10)]
 
 
+def test_events_period(client):
+    # Um dia [B, B + 86400) com um evento antes, dois dentro e um na borda de cima.
+    pi = {"X-Device-Id": "vguard-06", "Authorization": "Bearer " + app.new_device("vguard-06")}
+    B = 1_796_612_400                           # 07/12/2026 00:00 em Brasília
+    for ts in (B - 1, B, B + 86399, B + 86400):
+        assert client.put("/api/events/%s" % uuid.uuid4(), json=event_body(float(ts)), headers=pi).status_code == 200
+    ts = lambda q: [e["ts"] for e in client.get("/api/events?device=vguard-06" + q, auth=VIEWER).json()]
+
+    assert ts("&since=%d&until=%d" % (B, B + 86400)) == [B + 86399, B]     # until fora, do mais novo
+    assert ts("&since=%d" % B) == [B + 86400, B + 86399, B]
+    assert ts("&until=%d" % B) == [B - 1]
+    assert ts("") == [B + 86400, B + 86399, B, B - 1]                      # sem período: como antes
+    assert ts("&since=%d&until=%d&limit=1" % (B, B + 86400)) == [B + 86399]
+
+
+def test_days(client):
+    # 07/12/2026 02:30 UTC = 06/12 23:30 em Brasília: o dia depende do fuso.
+    pi = {"X-Device-Id": "vguard-07", "Authorization": "Bearer " + app.new_device("vguard-07")}
+    T = 1_796_610_600
+    with app.db() as cur:
+        psycopg2.extras.execute_values(cur, "INSERT INTO telemetry (device_id, ts, data) VALUES %s",
+                                       [("vguard-07", float(T + s), "{}") for s in range(3)]          # só telemetria
+                                       + [("vguard-07", float(T + 2 * 86400), "{}")])                 # os dois
+    for ts in (T, T + 86400, T + 2 * 86400, T + 2 * 86400 + 1):                                       # T + 86400: só evento
+        assert client.put("/api/events/%s" % uuid.uuid4(), json=event_body(float(ts)), headers=pi).status_code == 200
+    get = lambda q="": client.get("/api/days?device=vguard-07" + q, auth=VIEWER)
+
+    assert get().json() == [{"day": "2026-12-06", "events": 1, "telemetry": 3},
+                            {"day": "2026-12-07", "events": 1, "telemetry": 0},
+                            {"day": "2026-12-08", "events": 2, "telemetry": 1}]
+    assert [d["day"] for d in get("&tz=UTC").json()] == ["2026-12-07", "2026-12-08", "2026-12-09"]
+    assert get("&tz=Nada/Invalido").status_code == 400
+    assert client.get("/api/days?device=inexistente", auth=VIEWER).json() == []
+
+
 if __name__ == "__main__":
     with TestClient(app.app) as client:
         pi = reset()
@@ -243,4 +278,6 @@ if __name__ == "__main__":
         test_fleet(client)
         test_telemetry_period(client)
         test_telemetry_series(client)
+        test_events_period(client)
+        test_days(client)
     print("OK")

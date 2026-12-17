@@ -7,7 +7,8 @@ Recebe o que o Sync da Raspberry Pi envia e serve o dashboard:
     POST /api/health                 GET /api/devices  (frota)
     POST /api/telemetry              GET /api/health, /api/telemetry  (?device=<id>, ?since=, ?until=)
                                      GET /api/telemetry/series  (o gráfico: média, mín. e máx. por intervalo)
-    PUT  /api/events/{id}            GET /api/events (?device=<id>), /api/events/{id}
+    PUT  /api/events/{id}            GET /api/events (?device=<id>, ?since=, ?until=), /api/events/{id}
+                                     GET /api/days  (os dias com dados, para o calendário)
     PUT  /api/events/{id}/photo      GET /api/events/{id}/photo
                                      GET /  (index.html do dashboard)
 
@@ -27,6 +28,7 @@ import secrets
 import sys
 import time
 import uuid
+import zoneinfo
 from typing import Optional
 
 import psycopg2
@@ -56,6 +58,8 @@ TELEMETRY_POINTS = 3600
 # Acima disto o carro está andando: o mesmo MOVING_KMH do sem rosto na Pi
 # (integracao/events/event_manager.py) e do "Em movimento" do painel.
 MOVING_KMH = 3.0
+# Fusos que o /api/days aceita (a base do sistema; no Windows, só com o pacote tzdata).
+TIMEZONES = zoneinfo.available_timezones()
 
 
 # ============================================================
@@ -324,11 +328,38 @@ def health(device: Optional[str] = None):
 
 
 @app.get("/api/events", dependencies=[Depends(viewer)])
-def events(limit: int = 200, device: Optional[str] = None):
+def events(limit: int = 200, device: Optional[str] = None,
+           since: Optional[float] = None, until: Optional[float] = None):
+    """Do mais novo para o mais antigo. since/until (epoch, em s) como na telemetria: ts >= since e ts < until."""
     with db() as cur:
         cur.execute("SELECT * FROM events WHERE " + DEVICE_FILTER +
-                    " ORDER BY ts DESC LIMIT %(limit)s", {"device": device, "limit": limit})
+                    " AND (%(since)s IS NULL OR ts >= %(since)s) AND (%(until)s IS NULL OR ts < %(until)s)"
+                    " ORDER BY ts DESC LIMIT %(limit)s",
+                    {"device": device, "limit": limit, "since": since, "until": until})
         return [event_json(r) for r in cur.fetchall()]
+
+
+@app.get("/api/days", dependencies=[Depends(viewer)])
+def days(device: Optional[str] = None, tz: str = "America/Sao_Paulo"):
+    """
+    Os dias com dados, para o calendário do painel: eventos e linhas de
+    telemetria (~1 por segundo) por dia no fuso tz (o do navegador), do mais antigo ao mais novo.
+    """
+    # Validado aqui: um fuso que o PostgreSQL recusa viraria o 503 de "banco indisponível".
+    if tz not in TIMEZONES:
+        raise HTTPException(400, "fuso horário desconhecido")
+    # ponytail: lê o ts de toda a telemetria do carro; contar só os eventos, ou
+    # guardar a contagem por dia, se os carros simulados deixarem isto lento.
+    por_dia = ("SELECT (to_timestamp(ts) AT TIME ZONE %(tz)s)::date AS day, count(*) AS n"
+               " FROM {} WHERE " + DEVICE_FILTER + " GROUP BY 1")
+    with db() as cur:
+        cur.execute(
+            "SELECT to_char(day, 'YYYY-MM-DD') AS day, coalesce(e.n, 0) AS events, coalesce(t.n, 0) AS telemetry"
+            " FROM (" + por_dia.format("events") + ") e"
+            " FULL JOIN (" + por_dia.format("telemetry") + ") t USING (day) ORDER BY 1",
+            {"device": device, "tz": tz}
+        )
+        return cur.fetchall()
 
 
 @app.get("/api/events/{event_id}", dependencies=[Depends(viewer)])

@@ -189,12 +189,13 @@ Exigem login (HTTP Basic). Rotas descritas no README do dashboard:
 | `GET /` | O `index.html` do dashboard, sem cache |
 | `GET /api/devices` | Cada carro: modelo, placa, cor, último contato, última posição e alertas em 24 h |
 | `GET /api/health` | Última saúde recebida, com `last_contact` no horário do servidor |
-| `GET /api/events?limit=200` | Eventos, do mais novo para o mais antigo |
+| `GET /api/events?limit=200` | Eventos, do mais novo para o mais antigo; `&since=&until=` (epoch) limitam o período |
 | `GET /api/events/{id}` | Um evento, com a janela de ±10 s |
 | `GET /api/events/{id}/photo` | A foto, ou 404 se ainda não chegou |
 | `GET /api/telemetry` | As 10 000 linhas de telemetria mais recentes, em ordem de tempo |
+| `GET /api/days?tz=America/Sao_Paulo` | Os dias com eventos ou telemetria, com as contagens (o calendário do painel); 400 se o fuso não existir |
 
-`/api/health`, `/api/events` e `/api/telemetry` aceitam `?device=<id>` para
+`/api/health`, `/api/events`, `/api/telemetry` e `/api/days` aceitam `?device=<id>` para
 um carro só; sem ele, valem todos. Os formatos estão no README do dashboard.
 
 ## Modelo
