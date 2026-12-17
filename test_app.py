@@ -111,6 +111,7 @@ def test_dashboard(client, pi, event_id):
     # Antes de qualquer POST /health: campos do dispositivo vazios, sem quebrar.
     h = client.get("/api/health", auth=VIEWER).json()
     assert h["last_contact"] is None and h["pending"] is None and h["last_event"] == 1003.0
+    assert h["events_24h"] == 0             # eventos de 1970: fora das últimas 24 h
 
     health = {"ts": 1.0, "link": "wifi", "pending": {"telemetry": 0, "events": 0, "photos": 0},
               "storage": {"used": 0.4, "free_bytes": 10}, "temperature": 51.5,
@@ -167,6 +168,9 @@ def test_fleet(client):
     assert [r["ts"] for r in one("/api/telemetry?device=vguard-02")] == [now]
     assert len(one("/api/telemetry?device=vguard-01")) == 6
     assert one("/api/health?device=vguard-02")["last_contact"] is None
+    # A tela do carro mostra o mesmo número de alertas em 24 h que a frota.
+    assert one("/api/health?device=vguard-02")["events_24h"] == fleet["vguard-02"]["events_24h"] == 1
+    assert one("/api/health?device=vguard-01")["events_24h"] == fleet["vguard-01"]["events_24h"] == 0
     assert one("/api/health?device=vguard-01")["link"] == "wifi"
     assert one("/api/health?device=inexistente")["last_event"] is None
 

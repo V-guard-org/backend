@@ -309,7 +309,10 @@ def health(device: Optional[str] = None):
         row = cur.fetchone()
         cur.execute(
             "SELECT (SELECT MAX(ts) FROM events WHERE " + DEVICE_FILTER + ") AS event,"
-            " (SELECT MAX(ts) FROM telemetry WHERE " + DEVICE_FILTER + ") AS telemetry", q
+            " (SELECT MAX(ts) FROM telemetry WHERE " + DEVICE_FILTER + ") AS telemetry,"
+            # A mesma conta dos "alertas 24 h" da frota (/api/devices).
+            " (SELECT COUNT(*) FROM events WHERE " + DEVICE_FILTER + " AND ts > %(day)s) AS events_24h",
+            {**q, "day": time.time() - 86400}
         )
         last = cur.fetchone()
 
@@ -319,6 +322,7 @@ def health(device: Optional[str] = None):
         "pending": h.get("pending"),        # o que ainda está no cartão da Pi
         "storage": h.get("storage"),
         "last_event": last["event"],
+        "events_24h": last["events_24h"],   # recebidos pelo servidor; os da Pi a enviar estão em pending
         "last_telemetry": last["telemetry"],
         "link": h.get("link"),
         "temperature": h.get("temperature"),
